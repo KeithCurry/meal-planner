@@ -13,6 +13,8 @@ let recipes = [];
 let activePlan = null;   // newest row in meal_plans
 let planMeals = [];      // [{ id, recipe_id, recipes }] for activePlan
 let groceryRows = [];
+let planHistory = [];        // plans with meals, newest first: [{ id, created_at, confirmed_at, meals }]
+let lastHadAt = new Map(); // recipe id -> Date of the newest confirmed plan it was in
 
 // ---------- helpers ----------
 function esc(s) {
@@ -26,7 +28,25 @@ function toast(msg) {
   t.textContent = msg;
   t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.hidden = true), 2600);
+  toastTimer = setTimeout(() => (t.hidden = true), 3200);
+}
+
+// Grocery quantities live in their own column. If the database hasn't been updated yet, say how to fix it.
+function dbError(error) {
+  if (/quantity/i.test(error.message)) {
+    toast("The grocery list needs a one-time database update: run migrations/001_grocery_quantity.sql in Supabase.");
+  } else {
+    toast(error.message);
+  }
+}
+
+const DAY = 86400000;
+function ago(date) {
+  const days = Math.floor((Date.now() - date.getTime()) / DAY);
+  if (days < 1) return "today";
+  if (days < 7) return days === 1 ? "yesterday" : `${days} days ago`;
+  const weeks = Math.floor(days / 7);
+  return weeks === 1 ? "1 week ago" : `${weeks} weeks ago`;
 }
 
 const FRACTIONS = { "½": "1/2", "¼": "1/4", "¾": "3/4", "⅓": "1/3", "⅔": "2/3", "⅛": "1/8" };
@@ -50,52 +70,137 @@ function splitIngredient(line) {
   const m = line.match(/^(\d+\s+\d+\/\d+|\d+\/\d+|\d*\.?\d+)?\s*(.*)$/);
   return { qty: parseQty(m?.[1]), rest: (m?.[2] || line).trim() };
 }
+
+// ---------- ingredient parsing ----------
+// Ingredient names are compared loosely: quantities and units are stripped,
+// and a trailing "s" is dropped so "onions" and "onion" match.
+const UNIT_MAP = {
+  cup: "cup", cups: "cup",
+  tbsp: "tbsp", tbsps: "tbsp", tablespoon: "tbsp", tablespoons: "tbsp",
+  tsp: "tsp", tsps: "tsp", teaspoon: "tsp", teaspoons: "tsp",
+  lb: "lb", lbs: "lb", pound: "lb", pounds: "lb",
+  oz: "oz", ounce: "oz", ounces: "oz",
+  g: "g", gram: "g", grams: "g", kg: "kg", ml: "ml", l: "l", liter: "l", liters: "l",
+  pinch: "pinch", dash: "dash",
+  can: "can", cans: "can",
+  package: "package", packages: "package", pkg: "package",
+  bunch: "bunch", bunches: "bunch",
+  slice: "slice", slices: "slice",
+  piece: "piece", pieces: "piece",
+  clove: "clove", cloves: "clove",
+  bag: "bag", bags: "bag", box: "box", boxes: "box", jar: "jar", jars: "jar",
+  bottle: "bottle", bottles: "bottle", pack: "pack", packs: "pack",
+  roll: "roll", rolls: "roll", carton: "carton", cartons: "carton",
+  // Whole items with no unit ("1 chicken", "1 medium onion") share the "" unit
+  whole: "", medium: "", large: "", small: "",
+};
 // Units that convert to a shared base, so 2 tbsp + 1/4 cup can be added up
 const UNIT_FAMILY = {
   tsp: ["volume", 1], tbsp: ["volume", 3], cup: ["volume", 48], ml: ["volume", 0.2029], l: ["volume", 202.9],
   g: ["mass", 1], kg: ["mass", 1000], oz: ["mass", 28.35], lb: ["mass", 453.6],
 };
-const PLURAL_UNITS = new Set(["can", "package", "bunch", "slice", "piece", "clove"]);
+const PLURAL_UNITS = new Set(["can", "package", "bunch", "slice", "piece", "clove",
+  "bag", "box", "jar", "bottle", "pack", "roll", "carton"]);
+const PLURAL_SPELLING = { bunch: "bunches", box: "boxes" };
+// Items bought whole (a chicken, a can). Partly used leftovers here are the waste that matters.
+const WHOLE_UNITS = new Set(["", "can", "package", "bunch", "slice", "piece",
+  "bag", "box", "jar", "bottle", "pack", "carton"]);
 
-// Adds up the same ingredient across recipes: 3/4 lb + 3/4 lb -> 1.5 lb ground beef
-function combineIngredients(recipeList) {
+function cleanName(text) {
+  return text.toLowerCase()
+    .split(",")[0]
+    .replace(/\b(to taste|as needed|for serving|for garnish|optional)\b/g, " ")
+    .replace(/\bof\b/g, " ")
+    .replace(/[^a-z\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/s$/, "");
+}
+
+// "1/2 rotisserie chicken" -> { qty: 0.5, unit: "", key: "rotisserie chicken", name: "rotisserie chicken" }
+function parseIngredient(line) {
+  const { qty, rest } = splitIngredient(normalizeFractions(line));
+  const words = rest.replace(/\(.*?\)/g, " ").trim().split(/\s+/).filter(Boolean);
+  let unit = "";
+  const first = (words[0] || "").toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(UNIT_MAP, first)) {
+    unit = UNIT_MAP[first];
+    words.shift();
+  }
+  return { key: cleanName(words.join(" ")), name: words.join(" ").split(",")[0].trim(), unit, qty };
+}
+
+function recipeKeys(r) {
+  return new Set((r.ingredients || []).map((l) => parseIngredient(l).key).filter(Boolean));
+}
+
+// ---------- amounts ----------
+// An amount is kept as { dim, value, unit }. Volumes and weights are stored in a base
+// unit (tsp, g) so different units add up; anything else only adds to the same unit.
+function measure(qty, unit) {
+  if (qty === null || qty === undefined) return null;
+  const fam = UNIT_FAMILY[unit];
+  return fam ? { dim: fam[0], value: qty * fam[1], unit } : { dim: `unit:${unit}`, value: qty, unit };
+}
+function formatQty(qty, unit) {
+  const u = unit && PLURAL_UNITS.has(unit) && qty > 1 ? PLURAL_SPELLING[unit] || `${unit}s` : unit;
+  return [fmt(qty), u].filter(Boolean).join(" ");
+}
+function amountText({ dim, value, unit }) {
+  if (dim === "volume") {
+    if (value >= 12) return `${fmt(value / 48)} ${value > 48 ? "cups" : "cup"}`;
+    if (value >= 3) return `${fmt(value / 3)} tbsp`;
+    return `${fmt(value)} tsp`;
+  }
+  if (dim === "mass") return value >= 227 ? `${fmt(value / 453.6)} lb` : `${fmt(value / 28.35)} oz`;
+  return formatQty(value, unit);
+}
+// "1.5 lb" -> measure. A placeholder word is added so the unit isn't read as the item name.
+function parseAmount(text) {
+  if (!text || !/\d/.test(text)) return null;
+  const p = parseIngredient(`${text} x`);
+  return measure(p.qty, p.unit);
+}
+
+// Groups the same ingredient across recipe lines: 3/4 lb + 3/4 lb ground beef -> 1.5 lb
+function groupIngredients(lines) {
   const groups = new Map();
-  recipeList.forEach((r) =>
-    (r.ingredients || []).forEach((line) => {
-      const { key, name, unit, qty } = parseIngredient(line);
-      if (!key) return;
-      const family = UNIT_FAMILY[unit];
-      const groupKey = family ? `${key}|${family[0]}` : `${key}|${unit}`;
-      if (!groups.has(groupKey)) {
-        groups.set(groupKey, { name, unit, family, total: 0, counted: false, raw: normalizeFractions(line) });
-      }
-      if (qty === null) return;
-      const g = groups.get(groupKey);
-      g.total += family ? qty * family[1] : qty;
-      g.counted = true;
-    }));
+  lines.forEach((line) => {
+    const { key, name, unit, qty } = parseIngredient(line);
+    if (!key) return;
+    const fam = UNIT_FAMILY[unit];
+    const dim = fam ? fam[0] : `unit:${unit}`;
+    const groupKey = `${key}|${dim}`;
+    if (!groups.has(groupKey)) groups.set(groupKey, { key, name, amount: null });
+    const m = measure(qty, unit);
+    if (!m) return;
+    const g = groups.get(groupKey);
+    if (g.amount) g.amount.value += m.value;
+    else g.amount = m;
+  });
+  // "salt to taste" adds nothing when another line already says "1 tsp salt"
+  const measured = new Set([...groups.values()].filter((g) => g.amount).map((g) => g.key));
+  return [...groups.values()].filter((g) => g.amount || !measured.has(g.key));
+}
 
-  return [...groups.values()]
-    .map((g) => {
-      if (!g.counted) return g.raw;
-      if (g.family) {
-        let qty;
-        let unit;
-        if (g.family[0] === "volume") {
-          if (g.total >= 12) [qty, unit] = [g.total / 48, "cup"];
-          else if (g.total >= 3) [qty, unit] = [g.total / 3, "tbsp"];
-          else [qty, unit] = [g.total, "tsp"];
-        } else if (g.total >= 227) {
-          [qty, unit] = [g.total / 453.6, "lb"];
-        } else {
-          [qty, unit] = [g.total / 28.35, "oz"];
-        }
-        return `${fmt(qty)} ${unit} ${g.name}`;
-      }
-      const unit = g.unit && PLURAL_UNITS.has(g.unit) && g.total > 1 ? `${g.unit}s` : g.unit;
-      return [fmt(g.total), unit, g.name].filter(Boolean).join(" ");
-    })
-    .sort((a, b) => a.localeCompare(b));
+// Grocery rows for a set of recipes: [{ name: "ground beef", quantity: "1.5 lb" }]
+function combineIngredients(recipeList) {
+  return groupIngredients(recipeList.flatMap((r) => r.ingredients || []))
+    .map((g) => ({ name: g.name, quantity: g.amount ? amountText(g.amount) : "" }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+// "1 can (15 oz) black beans, drained" -> { name: "black beans", quantity: "1 can" }
+function splitLine(line) {
+  const p = parseIngredient(line);
+  if (p.qty === null || !p.name) return { name: line.trim(), quantity: "" };
+  return { name: p.name, quantity: formatQty(p.qty, p.unit) };
+}
+
+// Rows saved before quantities had their own column keep everything in the name ("1 can beans")
+function itemParts(g) {
+  if (g.quantity !== null && g.quantity !== undefined) return { name: g.name, quantity: g.quantity };
+  return splitLine(g.name);
 }
 
 // ---------- auth & startup ----------
@@ -116,8 +221,14 @@ async function init() {
   $("recipe-form").onsubmit = saveRecipe;
   $("r-pdf").onchange = (e) => e.target.files[0] && importPdf(e.target.files[0]);
   $("grocery-form").onsubmit = addManualItem;
+  $("item-form").onsubmit = saveItem;
+  $("i-delete").onclick = () => {
+    $("item-dialog").close();
+    checkItem($("item-form").dataset.id);
+  };
   $("search").oninput = renderRecipes;
   $("tag-filter").onchange = renderRecipes;
+  $("time-filter").onchange = renderRecipes;
   $("fav-only").onchange = renderRecipes;
   $("dialog-close").onclick = () => $("recipe-dialog").close();
   $("item-close").onclick = () => $("item-dialog").close();
@@ -139,6 +250,7 @@ function setUser(u) {
 }
 
 function showTab(name) {
+  closeSwap();
   currentTab = name;
   document.querySelectorAll(".tab").forEach((t) => (t.hidden = t.id !== `tab-${name}`));
   document.querySelectorAll("nav button[data-tab]").forEach((b) =>
@@ -149,11 +261,12 @@ function renderAll() {
   renderRecipes();
   renderPlanner();
   renderGrocery();
+  renderHistory();
 }
 
 // ---------- loading ----------
 async function loadAll() {
-  await Promise.all([loadRecipes(), loadPlan(), loadGrocery()]);
+  await Promise.all([loadRecipes(), loadPlan(), loadGrocery(), loadHistory()]);
   renderAll();
 }
 
@@ -185,7 +298,42 @@ async function loadGrocery() {
   groceryRows = data || [];
 }
 
+// Past plans (about two years) with their dinners, for the History tab and the plan generator
+async function loadHistory() {
+  const { data, error } = await sb.from("meal_plans")
+    .select("id, created_at, confirmed_at, plan_meals(recipe_id, position, recipes(id, title))")
+    .order("created_at", { ascending: false })
+    .limit(104);
+  if (error) return toast(error.message);
+  planHistory = (data || [])
+    .map((p) => ({
+      ...p,
+      meals: (p.plan_meals || []).filter((m) => m.recipes).sort((a, b) => a.position - b.position),
+    }))
+    .filter((p) => p.meals.length);
+
+  lastHadAt = new Map();
+  planHistory.filter((p) => p.confirmed_at).forEach((p) => {
+    const when = new Date(p.confirmed_at);
+    p.meals.forEach((m) => {
+      const prev = lastHadAt.get(m.recipe_id);
+      if (!prev || when > prev) lastHadAt.set(m.recipe_id, when);
+    });
+  });
+}
+
+async function refreshPlan() {
+  await Promise.all([loadPlan(), loadGrocery(), loadHistory()]);
+  renderAll();
+}
+
 // ---------- recipes ----------
+function timeMatches(r, filter) {
+  if (!filter) return true;
+  if (!r.minutes) return false;
+  return filter === "over30" ? r.minutes > 30 : r.minutes <= +filter;
+}
+
 function renderRecipes() {
   const tagSel = $("tag-filter");
   const tags = [...new Set(recipes.flatMap((r) => r.tags))].sort();
@@ -196,26 +344,33 @@ function renderRecipes() {
 
   const q = $("search").value.trim().toLowerCase();
   const tag = tagSel.value;
+  const time = $("time-filter").value;
+  const favOnly = $("fav-only").checked;
   const list = recipes.filter((r) => {
     const hay = (r.title + " " + r.ingredients.join(" ")).toLowerCase();
-    const favOnly = $("fav-only").checked;
-    return (!q || hay.includes(q)) && (!tag || r.tags.includes(tag)) && (!favOnly || r.is_favorite);
+    return (!q || hay.includes(q)) && (!tag || r.tags.includes(tag)) &&
+      (!favOnly || r.is_favorite) && timeMatches(r, time);
   });
 
-  const canAdd = activePlan && !activePlan.confirmed_at;
   $("recipe-list").innerHTML = list.length
     ? list.map((r) => {
         const inPlan = planMeals.some((m) => m.recipe_id === r.id);
         let planAction = "";
-        if (canAdd) {
+        if (activePlan) {
           planAction = inPlan
             ? `<span class="pill">In this week's plan</span>`
             : `<button class="primary" data-action="add-meal" data-id="${r.id}">Add to plan</button>`;
         }
+        const last = lastHadAt.get(r.id);
+        const meta = [
+          r.minutes ? `${r.minutes} min` : null,
+          `serves ${r.servings}`,
+          last ? `last had ${ago(last)}` : null,
+        ].filter(Boolean).join(" · ");
         return `
         <article class="card recipe">
           <div class="card-head"><h3>${esc(r.title)}</h3><button class="heart ${r.is_favorite ? "on" : ""}" data-action="toggle-fav" data-id="${r.id}" aria-label="${r.is_favorite ? "Remove from favorites" : "Add to favorites"}" title="${r.is_favorite ? "Remove from favorites" : "Add to favorites"}">${r.is_favorite ? "♥" : "♡"}</button></div>
-          <div class="meta">${r.minutes ? r.minutes + " min · " : ""}serves ${r.servings}</div>
+          <div class="meta">${meta}</div>
           <div>${r.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div>
           ${r.description ? `<p class="desc">${esc(r.description)}</p>` : ""}
           <div class="actions">
@@ -385,7 +540,10 @@ function renderPlanner() {
     ? `<ul class="meal-list">${planMeals.map((m) => `
         <li>
           <button class="link" data-action="open" data-id="${m.recipes.id}">${esc(m.recipes.title)}</button>
-          ${confirmed ? "" : `<div class="meal-tools"><select data-action="swap-meal" data-id="${m.id}"><option value="">Swap for...</option>${swapOptions(m.recipe_id)}</select><button class="ghost danger" data-action="remove-meal" data-id="${m.id}">Remove</button></div>`}
+          <div class="meal-tools">
+            <button class="swap-btn" data-action="swap-open" data-id="${m.id}" aria-haspopup="listbox">Swap for... ▾</button>
+            <button class="ghost danger" data-action="remove-meal" data-id="${m.id}">Remove</button>
+          </div>
         </li>`).join("")}</ul>`
     : `<p class="muted">No dinners added yet.</p>`;
 
@@ -393,25 +551,25 @@ function renderPlanner() {
     .filter((r) => !planMeals.some((m) => m.recipe_id === r.id))
     .map((r) => `<option value="${r.id}">${esc(r.title)}</option>`).join("");
 
-  const picker = confirmed ? "" : `
+  const picker = `
     <div class="picker">
       <select id="plan-pick"><option value="">Choose a dinner...</option>${options}</select>
       <button class="primary" data-action="add-meal-from-picker">Add</button>
-    </div>
-    <button class="primary big" data-action="confirm-plan" ${planMeals.length ? "" : "disabled"}>
-      I'm done building this week's plan
-    </button>`;
+    </div>`;
 
   el.innerHTML = `
     <div class="card">
       <h2>${confirmed ? "Meals this week" : "Building this week's plan"}</h2>
       ${confirmed
-        ? `<p class="muted">Confirmed ${new Date(activePlan.confirmed_at).toLocaleDateString()}. To change it, start a new plan.</p>`
-        : ""}
-      ${confirmed ? "" : genCard()}
+        ? `<p class="muted">Confirmed ${new Date(activePlan.confirmed_at).toLocaleDateString()}. You can still swap, add or remove dinners. The grocery list updates to match.</p>`
+        : genCard()}
       ${list}
       ${picker}
-      ${confirmed ? `<button class="primary" data-action="new-plan">Start a new plan</button>` : ""}
+      ${confirmed
+        ? `<button class="primary" data-action="new-plan">Start next week's plan</button>`
+        : `<button class="primary big" data-action="confirm-plan" ${planMeals.length ? "" : "disabled"}>
+            I'm done building this week's plan
+          </button>`}
     </div>`;
 }
 
@@ -427,84 +585,45 @@ async function toggleFavorite(id) {
 }
 
 // ---------- plan generator ----------
-// Ingredient names are compared loosely: quantities and units are stripped,
-// and a trailing "s" is dropped so "onions" and "onion" match.
-const UNIT_MAP = {
-  cup: "cup", cups: "cup",
-  tbsp: "tbsp", tbsps: "tbsp", tablespoon: "tbsp", tablespoons: "tbsp",
-  tsp: "tsp", tsps: "tsp", teaspoon: "tsp", teaspoons: "tsp",
-  lb: "lb", lbs: "lb", pound: "lb", pounds: "lb",
-  oz: "oz", ounce: "oz", ounces: "oz",
-  g: "g", gram: "g", grams: "g", kg: "kg", ml: "ml", l: "l", liter: "l", liters: "l",
-  pinch: "pinch", dash: "dash",
-  can: "can", cans: "can",
-  package: "package", packages: "package", pkg: "package",
-  bunch: "bunch", bunches: "bunch",
-  slice: "slice", slices: "slice",
-  piece: "piece", pieces: "piece",
-  // Whole items with no unit ("1 chicken", "1 medium onion") share the "" unit
-  whole: "", medium: "", large: "", small: "",
-};
-// Items bought whole (a chicken, a can). Partly used leftovers here are the waste that matters.
-const WHOLE_UNITS = new Set(["", "can", "package", "bunch", "slice", "piece"]);
+// Ingredients almost every recipe uses. They say nothing about whether two dinners
+// share a shopping trip, so they don't count toward the "shared ingredients" score.
+const STAPLES = new Set([
+  "salt", "kosher salt", "sea salt", "pepper", "black pepper", "salt and pepper",
+  "water", "olive oil", "extra virgin olive oil", "vegetable oil", "canola oil", "oil", "cooking spray",
+  "butter", "unsalted butter", "sugar", "flour", "all purpose flour",
+  "garlic", "garlic clove", "minced garlic", "garlic powder", "onion powder",
+]);
 
-function cleanName(text) {
-  return text.toLowerCase()
-    .split(",")[0]
-    .replace(/\bof\b/g, " ")
-    .replace(/[^a-z\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/s$/, "");
-}
+const RECENT_PLANS = 4;
 
-// "1/2 rotisserie chicken" -> { qty: 0.5, unit: "", key: "rotisserie chicken" }
-function parseIngredient(line) {
-  const { qty, rest } = splitIngredient(normalizeFractions(line));
-  const words = rest.replace(/\(.*?\)/g, " ").trim().split(/\s+/).filter(Boolean);
-  let unit = "";
-  const first = (words[0] || "").toLowerCase();
-  if (Object.prototype.hasOwnProperty.call(UNIT_MAP, first)) {
-    unit = UNIT_MAP[first];
-    words.shift();
-  }
-  return { key: cleanName(words.join(" ")), name: words.join(" ").split(",")[0].trim(), unit, qty };
-}
-
-function recipeKeys(r) {
-  return new Set((r.ingredients || []).map((l) => parseIngredient(l).key).filter(Boolean));
-}
-
-// Recipes used in the last four confirmed plans count as "recent" and are skipped when possible
-async function loadRecentIds() {
-  const { data, error } = await sb.from("plan_meals")
-    .select("recipe_id, plan_id, meal_plans(id, created_at, confirmed_at)");
-  if (error) { toast(error.message); return new Set(); }
-  const plans = new Map();
-  (data || []).forEach((m) => {
-    const p = m.meal_plans;
-    if (!p || !p.confirmed_at) return;
-    if (!plans.has(p.id)) plans.set(p.id, { created: p.created_at, ids: [] });
-    plans.get(p.id).ids.push(m.recipe_id);
-  });
-  const latest = [...plans.values()]
-    .sort((a, b) => b.created.localeCompare(a.created))
-    .slice(0, 4);
-  return new Set(latest.flatMap((p) => p.ids));
-}
-
-// Greedy pick. Recipes from the last four confirmed plans are skipped unless there
-// aren't enough others. Each pick is scored on:
-//  - shared ingredients with what's already chosen, so one shopping trip covers more
+// Recipes in the last few confirmed plans are skipped unless there aren't enough others.
+// Each pick is then scored on:
+//  - freshness: recipes never made, or not made for longest, score highest
+//  - shared ingredients with what's already chosen (staples like salt and oil don't count)
 //  - leftovers: buying whole items (a chicken, a can) that would be left partly unused
 //    is penalized, and recipes that finish off a partial amount are rewarded
-//    (1/2 chicken + 1/2 chicken = 1 chicken, no waste)
 //  - tags not yet in the plan, for variety
-// A little randomness means "Generate" gives a different plan each time.
-function suggestPlan(count, recentIds) {
+//  - a good dose of randomness, so "Generate" gives a different plan each time
+function suggestPlan(count) {
+  const confirmedPlans = planHistory.filter((p) => p.confirmed_at);
+  const recentIds = new Set(confirmedPlans.slice(0, RECENT_PLANS).flatMap((p) => p.meals.map((m) => m.recipe_id)));
+  const now = Date.now();
+  const freshness = (id) => {
+    const last = lastHadAt.get(id);
+    if (!last) return 3;
+    const weeks = (now - last.getTime()) / (7 * DAY);
+    return Math.min(weeks, 12) / 4;
+  };
+
   const pool = recipes.map((r) => {
     const items = (r.ingredients || []).map(parseIngredient).filter((i) => i.key);
-    return { r, items, keys: new Set(items.map((i) => i.key)), recent: recentIds.has(r.id) };
+    return {
+      r,
+      items,
+      keys: new Set(items.map((i) => i.key).filter((k) => !STAPLES.has(k))),
+      recent: recentIds.has(r.id),
+      fresh: freshness(r.id),
+    };
   });
   const totals = new Map();    // "key|unit" -> amount already in the plan
   const sharedKeys = new Set();
@@ -518,9 +637,9 @@ function suggestPlan(count, recentIds) {
     return sum + leftover(before + qty) - leftover(before);
   }, 0);
   const score = (c) => {
-    const overlap = [...c.keys].filter((k) => sharedKeys.has(k)).length;
+    const overlap = Math.min([...c.keys].filter((k) => sharedKeys.has(k)).length, 3);
     const newTags = c.r.tags.filter((t) => !tagCounts.has(t)).length;
-    return overlap * 2 - wasteChange(c) * 4 + newTags + Math.random();
+    return c.fresh + overlap - wasteChange(c) * 2 + Math.min(newTags, 2) * 0.5 + Math.random() * 3;
   };
 
   const best = (allowRecent) => {
@@ -539,7 +658,7 @@ function suggestPlan(count, recentIds) {
     if (!pick) break;
     chosen.push(pick);
     pick.items.forEach(({ key, unit, qty }) => {
-      sharedKeys.add(key);
+      if (!STAPLES.has(key)) sharedKeys.add(key);
       if (qty !== null) totals.set(`${key}|${unit}`, (totals.get(`${key}|${unit}`) || 0) + qty);
     });
     pick.r.tags.forEach((t) => tagCounts.set(t, (tagCounts.get(t) || 0) + 1));
@@ -560,19 +679,6 @@ function genCard() {
     </div>`;
 }
 
-// Options for swapping a dinner: recipes not in the plan, best ingredient match to the others first
-function swapOptions(currentRecipeId) {
-  const inPlan = new Set(planMeals.map((m) => m.recipe_id));
-  const otherKeys = new Set(
-    planMeals.filter((m) => m.recipe_id !== currentRecipeId)
-      .flatMap((m) => [...recipeKeys(m.recipes)]));
-  return recipes
-    .filter((r) => !inPlan.has(r.id))
-    .map((r) => ({ r, score: [...recipeKeys(r)].filter((k) => otherKeys.has(k)).length }))
-    .sort((a, b) => b.score - a.score || a.r.title.localeCompare(b.r.title))
-    .map(({ r }) => `<option value="${r.id}">${esc(r.title)}</option>`).join("");
-}
-
 async function ensureDraftPlan() {
   if (activePlan && !activePlan.confirmed_at) return activePlan.id;
   const { data, error } = await sb.from("meal_plans").insert({}).select("id").single();
@@ -589,8 +695,8 @@ async function generatePlan() {
 
   const planId = await ensureDraftPlan();
   if (!planId) return;
-  const recentIds = await loadRecentIds();
-  const { picks, usedRecent } = suggestPlan(count, recentIds);
+  await loadHistory();
+  const { picks, usedRecent } = suggestPlan(count);
 
   const { error: delErr } = await sb.from("plan_meals").delete().eq("plan_id", planId);
   if (delErr) return toast(delErr.message);
@@ -598,45 +704,114 @@ async function generatePlan() {
     picks.map((r, i) => ({ plan_id: planId, recipe_id: r.id, position: i })));
   if (error) return toast(error.message);
 
-  await loadPlan();
-  renderAll();
+  await refreshPlan();
   toast(usedRecent
-    ? "Not enough new recipes, so a repeat from the last 4 plans was included. Swap any you don't like."
-    : `Suggested ${picks.length} new dinners. Swap any you don't like, then confirm.`);
+    ? `Not enough new recipes, so a repeat from the last ${RECENT_PLANS} plans was included. Swap any you don't like.`
+    : `Suggested ${picks.length} dinners you haven't had lately. Swap any you don't like, then confirm.`);
 }
 
+// Adds (sign 1) or takes away (sign -1) one recipe's ingredients on the grocery list, so
+// changing a confirmed plan keeps the list in step. Amounts edited by hand are adjusted, not replaced.
+// keepKeys: ingredients other dinners in the plan still use, so items with no amount stay.
+async function adjustGrocery(recipe, sign, keepKeys = new Set()) {
+  const rows = visibleGrocery().map((g) => {
+    const parts = itemParts(g);
+    return { g, parts, key: cleanName(parts.name), amount: parseAmount(parts.quantity) };
+  });
+  const jobs = [];
+  const save = (row) => jobs.push(sb.from("grocery_items")
+    .update({ name: row.parts.name, quantity: amountText(row.amount) }).eq("id", row.g.id));
+  const drop = (row) => jobs.push(sb.from("grocery_items").delete().eq("id", row.g.id));
+
+  for (const ing of groupIngredients(recipe.ingredients || [])) {
+    const same = rows.filter((r) => r.key === ing.key);
+    const match = ing.amount
+      ? same.find((r) => r.amount && r.amount.dim === ing.amount.dim)
+      : sign > 0 ? same[0] : same.find((r) => !r.amount);
+
+    if (sign > 0) {
+      if (match && ing.amount) {
+        match.amount.value += ing.amount.value;
+        save(match);
+      } else if (!match) {
+        jobs.push(sb.from("grocery_items").insert({
+          plan_id: activePlan.id,
+          name: ing.name,
+          quantity: ing.amount ? amountText(ing.amount) : "",
+        }));
+      }
+    } else if (match) {
+      if (ing.amount) {
+        match.amount.value -= ing.amount.value;
+        if (match.amount.value > 1e-6) save(match);
+        else if (keepKeys.has(ing.key)) {
+          // Another dinner still needs some ("salt to taste"), so keep the item without an amount
+          jobs.push(sb.from("grocery_items").update({ name: match.parts.name, quantity: "" }).eq("id", match.g.id));
+        } else drop(match);
+      } else if (!keepKeys.has(ing.key)) {
+        drop(match);
+      }
+    }
+  }
+  const results = await Promise.all(jobs);
+  const failed = results.find((r) => r.error);
+  if (failed) { dbError(failed.error); return false; }
+  return true;
+}
+
+const keysOf = (recipeList) => new Set(recipeList.flatMap((r) => [...recipeKeys(r)]));
+
 async function swapMeal(planMealId, recipeId) {
+  closeSwap();
+  const meal = planMeals.find((m) => m.id === planMealId);
+  const next = recipes.find((r) => r.id === recipeId);
+  if (!meal || !next) return;
   const { error } = await sb.from("plan_meals").update({ recipe_id: recipeId }).eq("id", planMealId);
   if (error) return toast(error.message);
-  await loadPlan();
-  renderAll();
+  if (activePlan.confirmed_at) {
+    const others = planMeals.filter((m) => m.id !== planMealId).map((m) => m.recipes);
+    await adjustGrocery(meal.recipes, -1, keysOf([...others, next]));
+    await loadGrocery();
+    await adjustGrocery(next, 1);
+    toast(`Swapped in ${next.title}. Grocery list updated.`);
+  }
+  await refreshPlan();
 }
 
 async function addMeal(recipeId) {
-  if (!activePlan || activePlan.confirmed_at) return;
+  if (!activePlan) return;
+  const recipe = recipes.find((r) => r.id === recipeId);
   const { error } = await sb.from("plan_meals").insert({
     plan_id: activePlan.id,
     recipe_id: recipeId,
     position: planMeals.length,
   });
   if (error) return toast(error.message);
-  await loadPlan();
-  renderAll();
-  toast("Added to this week's plan");
+  if (activePlan.confirmed_at && recipe) {
+    await adjustGrocery(recipe, 1);
+    toast("Added to this week's plan. Grocery list updated.");
+  } else {
+    toast("Added to this week's plan");
+  }
+  await refreshPlan();
 }
 
 async function removeMeal(id) {
+  const meal = planMeals.find((m) => m.id === id);
   const { error } = await sb.from("plan_meals").delete().eq("id", id);
   if (error) return toast(error.message);
-  await loadPlan();
-  renderAll();
+  if (activePlan.confirmed_at && meal) {
+    const others = planMeals.filter((m) => m.id !== id).map((m) => m.recipes);
+    await adjustGrocery(meal.recipes, -1, keysOf(others));
+    toast(`Removed ${meal.recipes.title}. Grocery list updated.`);
+  }
+  await refreshPlan();
 }
 
 async function newPlan() {
   const { error } = await sb.from("meal_plans").insert({});
   if (error) return toast(error.message);
-  await Promise.all([loadPlan(), loadGrocery()]);
-  renderAll();
+  await refreshPlan();
   toast("New plan started");
 }
 
@@ -644,24 +819,159 @@ async function confirmPlan() {
   if (!activePlan || !planMeals.length) return;
   const ok = confirm(
     "Confirm this week's plan? The ingredients will be added to the grocery list. " +
-    "The plan can't be changed afterward. To change it, start a new plan."
+    "You can still change the dinners afterward and the list will follow."
   );
   if (!ok) return;
 
   const items = combineIngredients(planMeals.map((m) => m.recipes));
   if (items.length) {
-    const rows = items.map((name) => ({ plan_id: activePlan.id, name }));
+    const rows = items.map((i) => ({ plan_id: activePlan.id, name: i.name, quantity: i.quantity }));
     const { error } = await sb.from("grocery_items").insert(rows);
-    if (error) return toast(error.message);
+    if (error) return dbError(error);
   }
   const { error } = await sb.from("meal_plans")
     .update({ confirmed_at: new Date().toISOString() })
     .eq("id", activePlan.id);
   if (error) return toast(error.message);
 
-  await Promise.all([loadPlan(), loadGrocery()]);
-  renderAll();
+  await refreshPlan();
   toast("Plan confirmed. Grocery list updated.");
+}
+
+// ---------- swap menu with recipe preview ----------
+// A native <select> can't report which option the pointer is over, so the swap
+// list is a small custom menu. Hovering (or tabbing to) a recipe previews it.
+// On touch screens, the first tap previews and the "Swap to this" button confirms.
+let swapState = null; // { planMealId, previewId }
+const touchOnly = () => window.matchMedia("(hover: none)").matches;
+
+function swapCandidates(currentRecipeId) {
+  const inPlan = new Set(planMeals.map((m) => m.recipe_id));
+  const otherKeys = keysOf(planMeals.filter((m) => m.recipe_id !== currentRecipeId).map((m) => m.recipes));
+  return recipes
+    .filter((r) => !inPlan.has(r.id))
+    .map((r) => ({ r, score: [...recipeKeys(r)].filter((k) => otherKeys.has(k) && !STAPLES.has(k)).length }))
+    .sort((a, b) => b.score - a.score || a.r.title.localeCompare(b.r.title))
+    .map(({ r }) => r);
+}
+
+function openSwap(btn, planMealId) {
+  const reopening = swapState?.planMealId === planMealId;
+  closeSwap();
+  if (reopening) return; // second click on the same button closes it
+  const meal = planMeals.find((m) => m.id === planMealId);
+  if (!meal) return;
+  swapState = { planMealId, previewId: null };
+
+  const opts = swapCandidates(meal.recipe_id);
+  const pop = document.createElement("div");
+  pop.id = "swap-pop";
+  pop.className = "swap-pop";
+  pop.innerHTML = `
+    <div class="swap-list">
+      <input id="swap-search" placeholder="Search recipes" autocomplete="off">
+      <div class="swap-options" role="listbox" aria-label="Swap ${esc(meal.recipes.title)} for">
+        ${opts.length ? opts.map((r) => `
+          <button class="swap-opt" role="option" data-action="swap-pick" data-id="${r.id}">
+            <span>${esc(r.title)}</span>
+            ${r.minutes ? `<span class="muted">${r.minutes} min</span>` : ""}
+          </button>`).join("") : `<p class="muted">Every recipe is already in the plan.</p>`}
+      </div>
+    </div>
+    <div class="swap-preview" id="swap-preview">
+      <p class="muted preview-hint">${touchOnly() ? "Tap a recipe to preview it." : "Point at a recipe to preview it here."}</p>
+    </div>`;
+  document.body.appendChild(pop);
+  btn.setAttribute("aria-expanded", "true");
+
+  if (window.innerWidth > 720) {
+    const rect = btn.getBoundingClientRect();
+    const width = pop.offsetWidth;
+    const left = Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8));
+    pop.style.left = `${left + window.scrollX}px`;
+    pop.style.top = `${rect.bottom + window.scrollY + 6}px`;
+  }
+
+  $("swap-search").oninput = (e) => {
+    const q = e.target.value.trim().toLowerCase();
+    pop.querySelectorAll(".swap-opt").forEach((o) => {
+      o.hidden = q && !o.textContent.toLowerCase().includes(q);
+    });
+  };
+  if (!touchOnly()) $("swap-search").focus();
+}
+
+function closeSwap() {
+  $("swap-pop")?.remove();
+  document.querySelectorAll("[data-action='swap-open'][aria-expanded]").forEach((b) => b.removeAttribute("aria-expanded"));
+  swapState = null;
+}
+
+function previewSwap(id) {
+  if (!swapState || swapState.previewId === id) return;
+  const r = recipes.find((x) => x.id === id);
+  if (!r) return;
+  swapState.previewId = id;
+  document.querySelectorAll(".swap-opt").forEach((o) => o.classList.toggle("on", o.dataset.id === id));
+
+  const last = lastHadAt.get(r.id);
+  const meta = [
+    r.minutes ? `${r.minutes} min` : null,
+    `serves ${r.servings}`,
+    last ? `last had ${ago(last)}` : "not had yet",
+  ].filter(Boolean).join(" · ");
+  const ings = r.ingredients || [];
+  const steps = splitSteps(r.steps);
+  $("swap-preview").innerHTML = `
+    <div class="preview-head">
+      <h3>${esc(r.title)}</h3>
+      <button class="primary" data-action="swap-pick" data-id="${r.id}" data-confirm="1">Swap to this</button>
+    </div>
+    <p class="muted">${meta}</p>
+    <div>${(r.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div>
+    ${r.description ? `<p class="desc">${esc(r.description)}</p>` : ""}
+    <h4>Ingredients</h4>
+    <ul>${ings.length ? ings.map((i) => `<li>${esc(i)}</li>`).join("") : `<li class="muted">No ingredients saved.</li>`}</ul>
+    <h4>Steps</h4>
+    <ol>${steps.length ? steps.map((s) => `<li>${esc(s)}</li>`).join("") : `<li class="muted">No steps saved.</li>`}</ol>`;
+}
+
+function pickSwap(el) {
+  if (!swapState) return;
+  const id = el.dataset.id;
+  // On touch screens a tap on the list only previews; the button in the preview confirms
+  if (touchOnly() && !el.dataset.confirm) return previewSwap(id);
+  swapMeal(swapState.planMealId, id);
+}
+
+// ---------- history ----------
+function renderHistory() {
+  const el = $("history");
+  const weeks = planHistory.filter((p) => p.confirmed_at || (activePlan && p.id === activePlan.id));
+  if (!weeks.length) {
+    el.innerHTML = `<p class="muted empty">No weeks yet. Once you confirm a plan, its dinners show up here.</p>`;
+    return;
+  }
+  const known = new Set(recipes.map((r) => r.id));
+  el.innerHTML = weeks.map((p) => {
+    const date = new Date(p.confirmed_at || p.created_at);
+    const label = date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+    const isCurrent = activePlan && p.id === activePlan.id;
+    return `
+      <div class="card week">
+        <div class="week-head">
+          <h3>Week of ${esc(label)}</h3>
+          <span class="muted">${ago(date)}</span>
+          ${isCurrent ? `<span class="pill">Current plan</span>` : ""}
+          ${p.confirmed_at ? "" : `<span class="pill quiet">Not confirmed yet</span>`}
+        </div>
+        <ul class="week-meals">
+          ${p.meals.map((m) => known.has(m.recipe_id)
+            ? `<li><button class="link" data-action="open" data-id="${m.recipe_id}">${esc(m.recipes.title)}</button></li>`
+            : `<li>${esc(m.recipes.title)}</li>`).join("")}
+        </ul>
+      </div>`;
+  }).join("");
 }
 
 // ---------- grocery list ----------
@@ -686,20 +996,31 @@ const CATEGORY_RULES = [
   ["Produce", /\b(onions?|garlic|tomato(es)?|potato(es)?|carrots?|celery|lettuce|spinach|kale|broccoli|cabbage|zucchini|squash|cucumbers?|mushrooms?|corn|peas?|cilantro|parsley|basil|mint|scallions?|ginger|avocados?|lemons?|limes?|apples?|bananas?|berry|berries|oranges?|grapes?|fruits?|vegetables?|greens|asparagus|eggplants?|radish|leeks?|shallots?|chives?|dill|herbs?|strawberr(y|ies)|blueberr(y|ies)|raspberr(y|ies)|mangos?|pineapples?|peach(es)?|pears?|cauliflower|sweet potato(es)?|yams?|beets?|brussels sprouts|peppers?|chil(i|e)s?)\b/],
 ];
 
-function categoryOf(name) {
-  const n = name.toLowerCase();
+function categoryOf(text) {
+  const n = text.toLowerCase();
   const hit = CATEGORY_RULES.find(([, re]) => re.test(n));
   return hit ? hit[0] : "Other";
 }
+// Sorted by name; a quantity in cans still puts "1 can tomatoes" in Pantry & canned
+const itemCategory = (g) => {
+  if (g.category) return g.category;
+  const { name, quantity } = itemParts(g);
+  const byName = categoryOf(name);
+  return /\bcans?\b/.test(quantity) && byName !== "Frozen" ? "Pantry & canned" : byName;
+};
 
 function renderGrocery() {
   const items = visibleGrocery();
   const row = (g) => {
-    const current = g.category || categoryOf(g.name);
+    const { name, quantity } = itemParts(g);
+    const current = itemCategory(g);
     return `
     <div class="item">
-      <input type="checkbox" data-action="check-item" data-id="${g.id}" aria-label="Check off ${esc(g.name)}">
-      <button class="item-name" data-action="item-info" data-id="${g.id}">${esc(g.name)}</button>
+      <input type="checkbox" data-action="check-item" data-id="${g.id}" aria-label="Check off ${esc(name)}">
+      <button class="item-name" data-action="item-info" data-id="${g.id}" title="Edit">
+        <span class="item-title">${esc(name)}</span>
+        ${quantity ? `<span class="item-qty">${esc(quantity)}</span>` : ""}
+      </button>
       <select class="cat-pick" data-action="set-category" data-id="${g.id}" aria-label="Section">
         ${CATEGORY_ORDER.map((c) => `<option ${c === current ? "selected" : ""}>${c}</option>`).join("")}
       </select>
@@ -711,36 +1032,48 @@ function renderGrocery() {
     html += `<p class="muted">Confirm this week's plan to add its ingredients here.</p>`;
   }
   const groups = new Map(CATEGORY_ORDER.map((c) => [c, []]));
-  items.forEach((g) => groups.get(g.category || categoryOf(g.name)).push(g));
+  items.forEach((g) => (groups.get(itemCategory(g)) || groups.get("Other")).push(g));
   CATEGORY_ORDER.forEach((cat) => {
     const list = groups.get(cat);
+    list.sort((a, b) => itemParts(a).name.localeCompare(itemParts(b).name));
     if (list.length) {
       html += `<div class="card"><p class="group-title">${esc(cat)}</p>${list.map(row).join("")}</div>`;
     }
   });
   if (!items.length) {
     html += `<p class="muted empty">Nothing on the list yet.</p>`;
+  } else {
+    html += `<p class="muted hint">Tap an item to change its name or quantity, or to remove it.</p>`;
   }
   $("grocery-list").innerHTML = html;
 }
 
 async function addManualItem(e) {
   e.preventDefault();
-  const name = $("g-new").value.trim();
+  let name = $("g-new").value.trim();
+  let quantity = $("g-qty").value.trim();
   if (!name) return;
-  const { error } = await sb.from("grocery_items").insert({ name });
-  if (error) return toast(error.message);
+  // "1 can beans" typed in the item box is split into "beans" and "1 can"
+  if (!quantity && /^\d[\d\/. ]*\s/.test(name)) ({ name, quantity } = splitLine(name));
+  const { error } = await sb.from("grocery_items").insert({ name, quantity });
+  if (error) return dbError(error);
   $("g-new").value = "";
+  $("g-qty").value = "";
+  $("g-new").focus();
   await loadGrocery();
   renderGrocery();
 }
 
-// Shows which of this week's dinners use a grocery item, with the amount each one calls for
+// Opens the edit box for an item, with which of this week's dinners use it
 function showItemInfo(id) {
   const item = groceryRows.find((g) => g.id === id);
   if (!item) return;
-  const key = parseIngredient(item.name).key;
-  $("i-title").textContent = item.name;
+  const { name, quantity } = itemParts(item);
+  $("item-form").dataset.id = id;
+  $("i-name").value = name;
+  $("i-qty").value = quantity;
+
+  const key = cleanName(name);
   const uses = key
     ? planMeals
         .map((m) => ({
@@ -757,6 +1090,20 @@ function showItemInfo(id) {
         </li>`).join("")
     : `<li class="muted">Not used in this week's dinners. It was added by hand or came from an older plan.</li>`;
   $("item-dialog").showModal();
+}
+
+async function saveItem(e) {
+  e.preventDefault();
+  const id = $("item-form").dataset.id;
+  const name = $("i-name").value.trim();
+  if (!name) return;
+  const { error } = await sb.from("grocery_items")
+    .update({ name, quantity: $("i-qty").value.trim() }).eq("id", id);
+  if (error) return dbError(error);
+  $("item-dialog").close();
+  await loadGrocery();
+  renderGrocery();
+  toast("Item updated");
 }
 
 // Moves an item to a different store section (saved for the whole household)
@@ -777,6 +1124,7 @@ async function checkItem(id) {
 
 // ---------- event delegation ----------
 document.addEventListener("click", async (e) => {
+  if (swapState && !e.target.closest("#swap-pop, [data-action='swap-open']")) closeSwap();
   const el = e.target.closest("[data-action]");
   if (!el) return;
   const id = el.dataset.id;
@@ -790,6 +1138,8 @@ document.addEventListener("click", async (e) => {
       return;
     }
     case "remove-meal": return removeMeal(id);
+    case "swap-open": return openSwap(el, id);
+    case "swap-pick": return pickSwap(el);
     case "new-plan": return newPlan();
     case "confirm-plan": return confirmPlan();
     case "delete-recipe": return deleteRecipe(id);
@@ -799,13 +1149,31 @@ document.addEventListener("click", async (e) => {
   }
 });
 
+// Swap menu previews follow the mouse and the keyboard
+const previewFrom = (e) => {
+  if (touchOnly()) return;
+  const opt = e.target.closest?.(".swap-opt");
+  if (opt) previewSwap(opt.dataset.id);
+};
+document.addEventListener("mouseover", previewFrom);
+document.addEventListener("focusin", previewFrom);
+document.addEventListener("keydown", (e) => {
+  if (!swapState) return;
+  if (e.key === "Escape") return closeSwap();
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    const opts = [...document.querySelectorAll(".swap-opt:not([hidden])")];
+    if (!opts.length) return;
+    e.preventDefault();
+    const i = opts.indexOf(document.activeElement);
+    const next = e.key === "ArrowDown" ? Math.min(i + 1, opts.length - 1) : Math.max(i - 1, 0);
+    opts[next].focus();
+  }
+});
+window.addEventListener("resize", () => swapState && closeSwap());
+
 document.addEventListener("change", (e) => {
   const el = e.target.closest("[data-action='check-item']");
   if (el && el.checked) checkItem(el.dataset.id);
-
-  if (e.target.matches?.("[data-action='swap-meal']") && e.target.value) {
-    swapMeal(e.target.dataset.id, e.target.value);
-  }
 
   if (e.target.matches?.("[data-action='set-category']")) {
     setCategory(e.target.dataset.id, e.target.value);

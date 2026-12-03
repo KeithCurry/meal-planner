@@ -158,6 +158,8 @@ label input, label textarea { margin-top: 0.3rem; font-weight: 400; }
 /* ---------- grocery ---------- */
 .add-item { display: flex; gap: 0.5rem; margin-bottom: 1rem; }
 .add-item input { flex: 1; }
+.add-item .qty-input { flex: 0 1 190px; }
+.hint { text-align: center; margin-top: 0.5rem; }
 .group-title { font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0 0 0.4rem; }
 .item {
   display: flex;
@@ -174,6 +176,8 @@ label input, label textarea { margin-top: 0.3rem; font-weight: 400; }
 .cat-pick { width: auto; max-width: 170px; padding: 0.3rem 0.4rem; font-size: 0.82rem; }
 button.item-name {
   flex: 1;
+  display: flex;
+  flex-direction: column;
   border: none;
   background: none;
   padding: 0;
@@ -181,7 +185,12 @@ button.item-name {
   font-weight: 400;
   font-size: inherit;
   text-align: left;
+  min-width: 0;
 }
+.item-title { font-weight: 500; }
+.item-qty { color: var(--muted); font-size: 0.84rem; line-height: 1.3; }
+#item-form { margin-top: 1rem; }
+#item-form .actions { padding-top: 0; }
 .use-list { list-style: none; padding: 0; margin: 1rem 0 0; }
 .use-list li { padding: 0.8rem 0; border-bottom: 1px solid var(--border); }
 .use-list li:last-child { border-bottom: none; }
@@ -198,6 +207,62 @@ button.heart.on, button.heart:hover { color: #c4493f; background: none; }
 .generator input { width: 110px; }
 .meal-tools { display: flex; gap: 0.4rem; align-items: center; }
 .meal-tools select { width: auto; max-width: 200px; padding: 0.35rem 0.5rem; font-size: 0.85rem; }
+.swap-btn { padding: 0.35rem 0.6rem; font-size: 0.85rem; }
+.swap-btn[aria-expanded] { border-color: var(--accent); background: var(--accent-soft); }
+
+/* ---------- swap menu with recipe preview ---------- */
+.swap-pop {
+  position: absolute;
+  z-index: 30;
+  display: flex;
+  width: min(680px, calc(100vw - 16px));
+  height: min(440px, 70vh);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 18px 44px rgba(20, 40, 30, 0.18);
+  overflow: hidden;
+}
+.swap-list { flex: 0 0 260px; display: flex; flex-direction: column; border-right: 1px solid var(--border); }
+.swap-list input { border: none; border-bottom: 1px solid var(--border); border-radius: 0; padding: 0.7rem 0.8rem; }
+.swap-list input:focus { outline: none; }
+.swap-options { overflow-y: auto; flex: 1; padding: 0.3rem; }
+.swap-options > p { padding: 0.6rem; margin: 0; }
+.swap-opt {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  width: 100%;
+  border: none;
+  background: none;
+  text-align: left;
+  padding: 0.5rem 0.6rem;
+  border-radius: 8px;
+  font-size: 0.9rem;
+}
+.swap-opt .muted { font-size: 0.78rem; white-space: nowrap; }
+.swap-opt:hover, .swap-opt:focus, .swap-opt.on { background: var(--accent-soft); outline: none; }
+.swap-preview { flex: 1; overflow-y: auto; padding: 1rem 1.1rem; font-size: 0.9rem; }
+.preview-hint { margin-top: 2rem; text-align: center; }
+.preview-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.6rem; }
+.preview-head button { flex: none; padding: 0.4rem 0.75rem; font-size: 0.85rem; }
+.swap-preview h4 {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  margin: 0.9rem 0 0.3rem;
+}
+.swap-preview ul, .swap-preview ol { margin: 0; padding-left: 1.2rem; }
+.swap-preview li { margin-bottom: 0.3rem; }
+.swap-preview ol li::marker { color: var(--accent); font-weight: 700; }
+
+/* ---------- history ---------- */
+.week-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.3rem 0.75rem; margin-bottom: 0.4rem; }
+.week-head h3 { margin: 0; }
+.week-meals { margin: 0; padding-left: 1.2rem; }
+.week-meals li { padding: 0.2rem 0; }
+.pill.quiet { background: #f0f1ef; color: var(--muted); }
 
 /* ---------- recipe popup ---------- */
 dialog {
@@ -273,6 +338,23 @@ dialog::backdrop { background: rgba(20, 30, 25, 0.45); }
   .meal-list li { flex-wrap: wrap; gap: 0.5rem; }
   .meal-tools { width: 100%; justify-content: flex-end; }
   .meal-tools select { max-width: 60%; }
+
+  /* Swap menu becomes a sheet at the bottom of the screen, preview on top */
+  .swap-pop {
+    position: fixed;
+    left: 8px !important;
+    right: 8px;
+    bottom: 8px;
+    top: auto !important;
+    width: auto;
+    height: 82vh;
+    flex-direction: column-reverse;
+  }
+  .swap-list { flex: 0 0 42%; border-right: none; border-top: 1px solid var(--border); }
+  .swap-opt { padding: 0.7rem 0.6rem; font-size: 1rem; }
+  .add-item { flex-wrap: wrap; }
+  .add-item input { flex: 1 1 100%; }
+  .add-item .qty-input { flex: 1 1 auto; }
 
   .item { padding: 0.8rem 0.1rem; }
   .item input { width: 22px; height: 22px; }

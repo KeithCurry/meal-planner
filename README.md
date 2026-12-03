@@ -1,6 +1,6 @@
 # Household Meal Planner
 
-A static site (GitHub Pages) backed by Supabase. Features: recipe library with search and tags, a weekly planner with servings per meal, and a grocery list that scales ingredients and combines duplicates.
+A static site (GitHub Pages) backed by Supabase. Features: recipe library with search, tags and cook-time filters; a weekly planner you can keep changing after it's confirmed; a grocery list with separate item names and quantities that you can edit; and a history of past weeks.
 
 ## 1. Supabase setup (free tier)
 
@@ -11,6 +11,12 @@ A static site (GitHub Pages) backed by Supabase. Features: recipe library with s
 5. **Authentication > URL Configuration**: set **Site URL** to your GitHub Pages address, for example `https://yourname.github.io/meal-planner/`.
 6. **Project Settings > API**: copy the Project URL and the `anon public` key into `config.js`.
 
+### Database updates
+
+When a change needs a new column, the SQL is in `migrations/`. Run each file once in **SQL Editor**, in number order:
+
+- `001_grocery_quantity.sql`: gives grocery items a separate quantity.
+
 ## 2. GitHub Pages
 
 1. Create a repository (for example `meal-planner`) and push these files to it.
@@ -20,5 +26,6 @@ A static site (GitHub Pages) backed by Supabase. Features: recipe library with s
 ## Notes
 
 - The anon key is meant to be public. Row Level Security in `schema.sql` means each signed-in user can only read and write their own rows.
-- Grocery checkboxes are stored in the browser, per week, so they won't sync between devices.
+- Checking off a grocery item removes it from the list for everyone.
+- Changing a confirmed plan adds or takes away that dinner's ingredients on the grocery list. Amounts you've edited by hand are adjusted, not overwritten.
 - Use the app for personal, household use only.

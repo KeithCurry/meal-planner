@@ -20,6 +20,7 @@
       <button data-tab="recipes" class="active">Recipes</button>
       <button data-tab="planner">Weekly plan</button>
       <button data-tab="grocery">Grocery list</button>
+      <button data-tab="history">History</button>
       <button id="logout" class="ghost">Sign out</button>
     </nav>
   </header>
@@ -70,6 +71,13 @@
         <div class="toolbar">
           <input id="search" placeholder="Search recipes or ingredients">
           <select id="tag-filter"><option value="">All tags</option></select>
+          <select id="time-filter" aria-label="Cook time">
+            <option value="">Any cook time</option>
+            <option value="20">20 min or less</option>
+            <option value="25">25 min or less</option>
+            <option value="30">30 min or less</option>
+            <option value="over30">More than 30 min</option>
+          </select>
           <label class="fav-filter"><input type="checkbox" id="fav-only"> Favorites only</label>
         </div>
         <div id="recipe-list" class="grid"></div>
@@ -79,9 +87,15 @@
         <div id="planner"></div>
       </div>
 
+      <div id="tab-history" class="tab" hidden>
+        <p class="muted">Dinners from each confirmed plan, newest first.</p>
+        <div id="history"></div>
+      </div>
+
       <div id="tab-grocery" class="tab" hidden>
         <form id="grocery-form" class="add-item">
-          <input id="g-new" placeholder="Add something: napkins, distilled water...">
+          <input id="g-new" placeholder="Item, e.g. black beans" aria-label="Item">
+          <input id="g-qty" class="qty-input" placeholder="Quantity, e.g. 2 cans" aria-label="Quantity">
           <button type="submit" class="primary">Add</button>
         </form>
         <div id="grocery-list"></div>
@@ -105,8 +119,16 @@
   <dialog id="item-dialog">
     <div class="dialog-body">
       <button id="item-close" class="ghost dialog-close" aria-label="Close">×</button>
-      <h2 id="i-title"></h2>
-      <p class="muted">Used in this week's dinners</p>
+      <h2>Edit item</h2>
+      <form id="item-form">
+        <label>Item <input id="i-name" required></label>
+        <label>Quantity <input id="i-qty" placeholder="e.g. 2 cans, 1.5 lb"></label>
+        <div class="actions">
+          <button type="submit" class="primary">Save</button>
+          <button type="button" id="i-delete" class="ghost danger">Remove from list</button>
+        </div>
+      </form>
+      <h3>Used in this week's dinners</h3>
       <ul id="i-list" class="use-list"></ul>
     </div>
   </dialog>
