@@ -282,6 +282,7 @@ async function init() {
   $("search").oninput = renderRecipes;
   $("tag-filter").onchange = renderRecipes;
   $("time-filter").onchange = renderRecipes;
+  $("rating-filter").onchange = renderRecipes;
   $("fav-only").onchange = renderRecipes;
   $("dialog-close").onclick = () => $("recipe-dialog").close();
   $("recipe-dialog").addEventListener("close", () => { releaseWakeLock(); flushServings(); card = null; });
@@ -400,11 +401,13 @@ function renderRecipes() {
   const q = $("search").value.trim().toLowerCase();
   const tag = tagSel.value;
   const time = $("time-filter").value;
+  const rating = $("rating-filter").value;
   const favOnly = $("fav-only").checked;
   const list = recipes.filter((r) => {
     const hay = (r.title + " " + r.ingredients.join(" ")).toLowerCase();
     return (!q || hay.includes(q)) && (!tag || r.tags.includes(tag)) &&
-      (!favOnly || r.is_favorite) && timeMatches(r, time);
+      (!favOnly || r.is_favorite) && timeMatches(r, time) &&
+      (!rating || (rating === "none" ? !r.rating : (r.rating || 0) >= +rating));
   });
 
   $("recipe-list").innerHTML = list.length
