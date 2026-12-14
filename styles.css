@@ -320,27 +320,7 @@ dialog::backdrop { background: rgba(20, 30, 25, 0.45); }
 .wake-btn:hover { background: var(--accent-soft); }
 .wake-btn.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .wake-icon { font-size: 1.05rem; line-height: 1; }
-.step-text { display: block; }
-#d-steps .step-ings {
-  list-style: none;
-  margin: 0.35rem 0 0.2rem;
-  padding: 0.45rem 0.7rem;
-  background: var(--accent-soft);
-  border-radius: 10px;
-  font-size: 0.9em;
-  color: #2c3a32;
-}
-#d-steps .step-ings li { margin: 0.1rem 0; padding-left: 0.9rem; position: relative; }
-#d-steps .step-ings li::before { content: "•"; position: absolute; left: 0; color: var(--accent); }
-.divided {
-  font-size: 0.78em;
-  color: var(--muted);
-  border: 1px solid #c9d8cf;
-  border-radius: 999px;
-  padding: 0 0.4rem;
-  margin-left: 0.2rem;
-  white-space: nowrap;
-}
+
 
 /* ---------- toast ---------- */
 .toast {

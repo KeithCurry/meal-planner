@@ -399,42 +399,6 @@ function splitSteps(text) {
 }
 
 // ---------- cooking from the weekly plan ----------
-// Words that describe an ingredient rather than name it, so they're not used to spot it in a step
-const DESCRIPTORS = new Set([
-  "fresh", "chopped", "minced", "diced", "sliced", "grated", "shredded", "crushed", "dried", "ground",
-  "large", "medium", "small", "whole", "boneless", "skinless", "unsalted", "salted", "extra", "virgin",
-  "low", "sodium", "reduced", "fat", "free", "frozen", "canned", "cooked", "uncooked", "raw", "plain",
-  "finely", "roughly", "thinly", "packed", "light", "dark", "optional", "and", "the", "for", "with",
-]);
-const singular = (w) => w.replace(/ies$/, "y").replace(/(o|ch|sh|x)es$/, "$1").replace(/s$/, "");
-const escRe = (w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-// Matches a word with or without a plural ending: "walnut" finds "walnut", "walnuts"; "tomato" finds "tomatoes"
-const wordRe = (phrase) => new RegExp(`\\b${phrase.split(" ").map(escRe).join("\\s+")}(s|es)?\\b`, "i");
-
-// For each step, the ingredient lines it uses. A step uses an ingredient if it mentions
-// the ingredient's name ("kosher salt"), or a word from the name that no other
-// ingredient in the recipe shares ("salt", unless there's also "garlic salt").
-function stepIngredients(ingredientLines, steps) {
-  const items = ingredientLines.map((line) => {
-    const name = cleanName(parseIngredient(line).name || line);
-    const words = name.split(" ").filter((w) => w.length >= 3 && !DESCRIPTORS.has(w)).map(singular);
-    return { line, name: singular(name), words };
-  }).filter((i) => i.name);
-
-  const wordCount = new Map();
-  items.forEach((i) => new Set(i.words).forEach((w) => wordCount.set(w, (wordCount.get(w) || 0) + 1)));
-  items.forEach((i) => {
-    const aliases = i.words.filter((w) => wordCount.get(w) === 1 && w !== i.name);
-    i.patterns = [i.name, ...aliases].map(wordRe);
-  });
-
-  const perStep = steps.map((text) => items.filter((i) => i.patterns.some((re) => re.test(text))));
-  // Step numbers each ingredient appears in, so a repeat can say where else it's used
-  const where = new Map();
-  perStep.forEach((list, n) => list.forEach((i) => where.set(i, [...(where.get(i) || []), n + 1])));
-  return perStep.map((list, n) => list.map((i) => ({ line: i.line, alsoIn: where.get(i).filter((x) => x !== n + 1) })));
-}
-
 // Keeps the phone screen from dimming while cooking. The browser drops the lock when
 // the page is hidden, so it's taken again when you come back to the page.
 let wakeLock = null;
@@ -470,7 +434,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && wakeWanted && !wakeLock && $("recipe-dialog").open) takeWakeLock();
 });
 
-// fromPlan: opened from the Weekly plan, where the card is used to cook from
+// fromPlan: opened from the Weekly plan, where the card is used to cook from (shows Keep screen on)
 function openRecipe(id, fromPlan = false) {
   const r = recipes.find((x) => x.id === id);
   if (!r) return;
@@ -488,18 +452,8 @@ function openRecipe(id, fromPlan = false) {
     : `<li class="muted">No ingredients saved.</li>`;
 
   const steps = splitSteps(r.steps);
-  const perStep = fromPlan ? stepIngredients(ings, steps) : [];
   $("d-steps").innerHTML = steps.length
-    ? steps.map((s, i) => {
-        const used = perStep[i] || [];
-        const list = used.length
-          ? `<ul class="step-ings">${used.map((u) =>
-              `<li>${esc(u.line)}${u.alsoIn.length
-                ? ` <span class="divided" title="The amount shown is the recipe's total">also step ${u.alsoIn.join(", ")}</span>`
-                : ""}</li>`).join("")}</ul>`
-          : "";
-        return `<li><span class="step-text">${esc(s)}</span>${list}</li>`;
-      }).join("")
+    ? steps.map((s) => `<li>${esc(s)}</li>`).join("")
     : `<li class="muted">No steps saved for this recipe.</li>`;
 
   $("recipe-dialog").showModal();
