@@ -16,6 +16,7 @@ A static site (GitHub Pages) backed by Supabase. Features: recipe library with s
 When a change needs a new column, the SQL is in `migrations/`. Run each file once in **SQL Editor**, in number order:
 
 - `001_grocery_quantity.sql`: gives grocery items a separate quantity.
+- `002_cooking_and_planning.sql`: checked-off grocery items, servings and days per dinner, recipe ratings.
 
 ## 2. GitHub Pages
 
@@ -26,6 +27,6 @@ When a change needs a new column, the SQL is in `migrations/`. Run each file onc
 ## Notes
 
 - The anon key is meant to be public. Row Level Security in `schema.sql` means each signed-in user can only read and write their own rows.
-- Checking off a grocery item removes it from the list for everyone.
+- Checking off a grocery item moves it to a "Checked off" section at the bottom, for everyone. That section clears when a new weekly plan starts.
 - Changing a confirmed plan adds or takes away that dinner's ingredients on the grocery list. Amounts you've edited by hand are adjusted, not overwritten.
 - Use the app for personal, household use only.

@@ -31,10 +31,13 @@ function toast(msg) {
   toastTimer = setTimeout(() => (t.hidden = true), 3200);
 }
 
-// Grocery quantities live in their own column. If the database hasn't been updated yet, say how to fix it.
+// New features need new database columns. If one is missing, say which update to run.
+const MIGRATION_FOR = { quantity: "001_grocery_quantity.sql" };
 function dbError(error) {
-  if (/quantity/i.test(error.message)) {
-    toast("The grocery list needs a one-time database update: run migrations/001_grocery_quantity.sql in Supabase.");
+  const m = error.message.match(/'(\w+)' column|column "?(?:\w+\.)?(\w+)"? does not exist/);
+  const col = m && (m[1] || m[2]);
+  if (col) {
+    toast(`This needs a one-time database update: run migrations/${MIGRATION_FOR[col] || "002_cooking_and_planning.sql"} in Supabase.`);
   } else {
     toast(error.message);
   }
@@ -203,6 +206,45 @@ function itemParts(g) {
   return splitLine(g.name);
 }
 
+// ---------- servings ----------
+const NICE_FRACTIONS = [[0, ""], [1 / 8, "1/8"], [1 / 4, "1/4"], [1 / 3, "1/3"], [3 / 8, "3/8"], [1 / 2, "1/2"],
+  [5 / 8, "5/8"], [2 / 3, "2/3"], [3 / 4, "3/4"], [7 / 8, "7/8"], [1, ""]];
+// 1.5 -> "1 1/2", 0.333 -> "1/3"; amounts that aren't near a kitchen fraction show as decimals
+function niceQty(n) {
+  let whole = Math.floor(n);
+  const rest = n - whole;
+  let best = NICE_FRACTIONS.reduce((a, b) => (Math.abs(b[0] - rest) < Math.abs(a[0] - rest) ? b : a));
+  if (Math.abs(best[0] - rest) > 0.04) return fmt(Math.round(n * 100) / 100);
+  if (best[0] === 1) { whole += 1; best = NICE_FRACTIONS[0]; }
+  if (!whole) return best[1] || "0";
+  return best[1] ? `${whole} ${best[1]}` : String(whole);
+}
+// "1 1/2 cups flour" x2 -> "3 cups flour". Lines without a leading amount, or with a range
+// like "2-3 cloves", stay as written.
+function scaleLine(line, factor) {
+  if (factor === 1) return line;
+  const m = normalizeFractions(line).match(/^(\d+\s+\d+\/\d+|\d+\/\d+|\d*\.?\d+)(\s*)(.*)$/);
+  if (!m || /^(-|–|to\s)/.test(m[3])) return line;
+  const qty = parseQty(m[1]);
+  if (!qty) return line;
+  const scaled = qty * factor;
+  let rest = m[3];
+  const word = (rest.match(/^[A-Za-z]+/) || [])[0];
+  const unit = word && UNIT_MAP[word.toLowerCase()];
+  if (unit && PLURAL_UNITS.has(unit)) {
+    rest = (scaled > 1 ? PLURAL_SPELLING[unit] || `${unit}s` : unit) + rest.slice(word.length);
+  }
+  return `${niceQty(scaled)}${m[2] || " "}${rest}`;
+}
+function scaledRecipe(r, servings) {
+  if (!servings || !r.servings || servings === r.servings) return r;
+  const f = servings / r.servings;
+  return { ...r, ingredients: (r.ingredients || []).map((l) => scaleLine(l, f)) };
+}
+// A dinner in the plan can be set to more or fewer servings than its recipe
+const mealServings = (m) => m.servings || m.recipes.servings;
+const mealRecipe = (m) => scaledRecipe(m.recipes, m.servings);
+
 // ---------- auth & startup ----------
 async function init() {
   $("login-form").onsubmit = async (e) => {
@@ -224,14 +266,25 @@ async function init() {
   $("item-form").onsubmit = saveItem;
   $("i-delete").onclick = () => {
     $("item-dialog").close();
-    checkItem($("item-form").dataset.id);
+    deleteItem($("item-form").dataset.id);
   };
+  $("r-cancel").onclick = () => { resetRecipeForm(); showTab("recipes"); };
+  $("d-edit").onclick = () => { const id = card?.recipe.id; $("recipe-dialog").close(); editRecipe(id); };
+  $("serv-minus").onclick = () => changeServings(-1);
+  $("serv-plus").onclick = () => changeServings(1);
+  $("d-rating").onclick = (e) => { const b = e.target.closest("[data-star]"); if (b) setRating(+b.dataset.star); };
+  $("d-steps").onclick = (e) => { const li = e.target.closest("li[data-step]"); if (li) toggleStep(+li.dataset.step); };
+  $("d-steps").onkeydown = (e) => {
+    const li = e.target.closest("li[data-step]");
+    if (li && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); toggleStep(+li.dataset.step); }
+  };
+  $("steps-reset").onclick = resetSteps;
   $("search").oninput = renderRecipes;
   $("tag-filter").onchange = renderRecipes;
   $("time-filter").onchange = renderRecipes;
   $("fav-only").onchange = renderRecipes;
   $("dialog-close").onclick = () => $("recipe-dialog").close();
-  $("recipe-dialog").addEventListener("close", releaseWakeLock);
+  $("recipe-dialog").addEventListener("close", () => { releaseWakeLock(); flushServings(); card = null; });
   $("wake-btn").onclick = toggleWakeLock;
   $("item-close").onclick = () => $("item-dialog").close();
 
@@ -286,7 +339,7 @@ async function loadPlan() {
   planMeals = [];
   if (activePlan) {
     const { data: rows, error: err2 } = await sb.from("plan_meals")
-      .select("id, recipe_id, recipes(*)")
+      .select("*, recipes(*)")
       .eq("plan_id", activePlan.id)
       .order("position");
     if (err2) return toast(err2.message);
@@ -369,15 +422,18 @@ function renderRecipes() {
           `serves ${r.servings}`,
           last ? `last had ${ago(last)}` : null,
         ].filter(Boolean).join(" · ");
+        const stars = r.rating ? `<div class="stars-mini" title="Your rating: ${r.rating} of 5">${starText(r.rating)}</div>` : "";
         return `
         <article class="card recipe">
           <div class="card-head"><h3>${esc(r.title)}</h3><button class="heart ${r.is_favorite ? "on" : ""}" data-action="toggle-fav" data-id="${r.id}" aria-label="${r.is_favorite ? "Remove from favorites" : "Add to favorites"}" title="${r.is_favorite ? "Remove from favorites" : "Add to favorites"}">${r.is_favorite ? "♥" : "♡"}</button></div>
+          ${stars}
           <div class="meta">${meta}</div>
           <div>${r.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div>
           ${r.description ? `<p class="desc">${esc(r.description)}</p>` : ""}
           <div class="actions">
             <button data-action="open" data-id="${r.id}">View meal</button>
             ${planAction}
+            <button class="ghost" data-action="edit-recipe" data-id="${r.id}">Edit</button>
             <button class="ghost danger" data-action="delete-recipe" data-id="${r.id}">Delete</button>
           </div>
         </article>`;
@@ -434,29 +490,167 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && wakeWanted && !wakeLock && $("recipe-dialog").open) takeWakeLock();
 });
 
-// fromPlan: opened from the Weekly plan, where the card is used to cook from (shows Keep screen on)
-function openRecipe(id, fromPlan = false) {
+// The open recipe card: { recipe, mealId (when opened from the Weekly plan), servings, fromPlan, done }
+let card = null;
+
+const starText = (n) => "★".repeat(n) + "☆".repeat(5 - n);
+
+// fromPlan: opened from the Weekly plan, where the card is used to cook from.
+// That adds Keep screen on, tap-a-step-when-done, and servings saved to the plan.
+function openRecipe(id, fromPlan = false, mealId = null) {
   const r = recipes.find((x) => x.id === id);
   if (!r) return;
   releaseWakeLock();
+  const meal = mealId ? planMeals.find((m) => m.id === mealId) : null;
+  card = { recipe: r, mealId: meal ? meal.id : null, fromPlan, servings: meal ? mealServings(meal) : r.servings, done: fromPlan ? loadDone(r.id) : new Set() };
   $("wake-btn").hidden = !(fromPlan && "wakeLock" in navigator);
   $("d-title").textContent = r.title;
-  $("d-meta").textContent = [
-    r.minutes ? `Cook time about ${r.minutes} min` : null,
-    `serves ${r.servings}`,
-  ].filter(Boolean).join(" · ");
+  $("d-meta").textContent = r.minutes ? `Cook time about ${r.minutes} min` : "";
+  $("d-meta").hidden = !r.minutes;
+  renderRating();
+  renderServings();
+  renderSteps();
+  $("recipe-dialog").showModal();
+}
 
-  const ings = r.ingredients || [];
+function renderRating() {
+  const n = card.recipe.rating || 0;
+  $("d-rating").innerHTML = [1, 2, 3, 4, 5].map((i) =>
+    `<button type="button" class="star ${i <= n ? "on" : ""}" data-star="${i}" aria-label="Rate ${i} of 5" aria-pressed="${i <= n}">${i <= n ? "★" : "☆"}</button>`).join("") +
+    `<span class="muted rating-note">${n ? "Your rating" : "Tap to rate"}</span>`;
+}
+
+// Tapping the current rating again clears it
+async function setRating(n) {
+  const r = card?.recipe;
+  if (!r) return;
+  const next = r.rating === n ? null : n;
+  const { error } = await sb.from("recipes").update({ rating: next }).eq("id", r.id);
+  if (error) return dbError(error);
+  r.rating = next;
+  renderRating();
+  renderRecipes();
+}
+
+function renderServings() {
+  const r = card.recipe;
+  $("serv-count").textContent = card.servings;
+  $("serv-minus").disabled = card.servings <= 1;
+  const changed = card.servings !== r.servings;
+  $("serv-note").textContent = card.mealId
+    ? (changed ? `Recipe makes ${r.servings}. Saved for this week's plan.` : "")
+    : (changed ? `Recipe makes ${r.servings}. Just for this view.` : "");
+  const ings = scaledRecipe(r, card.servings).ingredients || [];
   $("d-ingredients").innerHTML = ings.length
     ? ings.map((i) => `<li>${esc(i)}</li>`).join("")
     : `<li class="muted">No ingredients saved.</li>`;
+}
 
-  const steps = splitSteps(r.steps);
+// Servings set on a Weekly plan card are saved to the plan (and the grocery list) a moment
+// after the last tap, so tapping + three times makes one change.
+let servingsTimer = null;
+let servingsChain = Promise.resolve();
+function changeServings(delta) {
+  if (!card) return;
+  card.servings = Math.min(99, Math.max(1, card.servings + delta));
+  renderServings();
+  if (!card.mealId) return;
+  clearTimeout(servingsTimer);
+  const { mealId, servings } = card;
+  servingsTimer = setTimeout(() => queueServings(mealId, servings), 700);
+}
+function flushServings() {
+  if (!servingsTimer || !card?.mealId) return;
+  clearTimeout(servingsTimer);
+  queueServings(card.mealId, card.servings);
+}
+function queueServings(mealId, servings) {
+  servingsTimer = null;
+  servingsChain = servingsChain.then(() => saveMealServings(mealId, servings));
+}
+async function saveMealServings(mealId, servings) {
+  const meal = planMeals.find((m) => m.id === mealId);
+  if (!meal || mealServings(meal) === servings) return;
+  const before = mealRecipe(meal);
+  const value = servings === meal.recipes.servings ? null : servings;
+  const { error } = await sb.from("plan_meals").update({ servings: value }).eq("id", mealId);
+  if (error) return dbError(error);
+  meal.servings = value;
+  if (activePlan?.confirmed_at) {
+    await replaceInGrocery(before, mealRecipe(meal), keysOf(planMeals.map(mealRecipe)));
+    toast(`${meal.recipes.title} set to ${servings} servings. Grocery list updated.`);
+  }
+  await refreshPlan();
+}
+
+// Steps tapped as done are remembered on this device until the end of the day
+const today = () => new Date().toLocaleDateString("en-CA");
+function loadDone(recipeId) {
+  try {
+    const v = JSON.parse(localStorage.getItem(`steps-done:${recipeId}`) || "null");
+    if (v && v.day === today()) return new Set(v.done);
+  } catch (e) { /* ignore */ }
+  return new Set();
+}
+function saveDone() {
+  try {
+    localStorage.setItem(`steps-done:${card.recipe.id}`, JSON.stringify({ day: today(), done: [...card.done] }));
+  } catch (e) { /* ignore */ }
+}
+function renderSteps() {
+  const steps = splitSteps(card.recipe.steps);
+  const tappable = card.fromPlan && steps.length;
   $("d-steps").innerHTML = steps.length
-    ? steps.map((s) => `<li>${esc(s)}</li>`).join("")
+    ? steps.map((s, i) => tappable
+        ? `<li data-step="${i}" class="step ${card.done.has(i) ? "done" : ""}" tabindex="0" role="button" aria-pressed="${card.done.has(i)}">${esc(s)}</li>`
+        : `<li>${esc(s)}</li>`).join("")
     : `<li class="muted">No steps saved for this recipe.</li>`;
+  $("steps-hint").hidden = !tappable;
+  $("steps-reset").hidden = !card.done.size;
+}
+function toggleStep(i) {
+  if (!card?.fromPlan) return;
+  if (card.done.has(i)) card.done.delete(i); else card.done.add(i);
+  saveDone();
+  renderSteps();
+  $("d-steps").querySelector(`[data-step="${i}"]`)?.focus({ preventScroll: true });
+}
+function resetSteps() {
+  if (!card) return;
+  card.done.clear();
+  saveDone();
+  renderSteps();
+}
 
-  $("recipe-dialog").showModal();
+// Editing reuses the Add recipe form
+let editingId = null;
+function editRecipe(id) {
+  const r = recipes.find((x) => x.id === id);
+  if (!r) return;
+  editingId = id;
+  $("r-title").value = r.title;
+  $("r-desc").value = r.description || "";
+  $("r-minutes").value = r.minutes ?? "";
+  $("r-servings").value = r.servings || 4;
+  $("r-tags").value = (r.tags || []).join(", ");
+  $("r-ingredients").value = (r.ingredients || []).join("\n");
+  $("r-steps").value = r.steps || "";
+  $("pdf-status").textContent = "";
+  showEditMode(true);
+  showTab("add");
+  window.scrollTo(0, 0);
+}
+function showEditMode(on) {
+  $("form-title").textContent = on ? "Edit recipe" : "Add a recipe";
+  $("r-save").textContent = on ? "Save changes" : "Save recipe";
+  $("r-cancel").hidden = !on;
+}
+function resetRecipeForm() {
+  $("recipe-form").reset();
+  $("r-servings").value = 4;
+  $("pdf-status").textContent = "";
+  editingId = null;
+  showEditMode(false);
 }
 
 async function saveRecipe(e) {
@@ -471,14 +665,37 @@ async function saveRecipe(e) {
     ingredients: $("r-ingredients").value.split("\n").map((x) => x.trim()).filter(Boolean),
     steps: $("r-steps").value.trim() || null,
   };
+  if (editingId) return updateRecipe(editingId, row);
   const { error } = await sb.from("recipes").insert(row);
   if (error) return toast(error.message);
-  e.target.reset();
-  $("r-servings").value = 4;
-  $("pdf-status").textContent = "";
+  resetRecipeForm();
   await loadAll();
   showTab("recipes");
   toast("Recipe saved");
+}
+
+// If the recipe is in this week's confirmed plan, the grocery list swaps the old ingredients for the new
+async function updateRecipe(id, row) {
+  const old = recipes.find((r) => r.id === id);
+  const { error } = await sb.from("recipes").update(row).eq("id", id);
+  if (error) return dbError(error);
+  let groceryNote = "";
+  const meals = activePlan?.confirmed_at ? planMeals.filter((m) => m.recipe_id === id) : [];
+  const changed = old && (old.servings !== row.servings ||
+    JSON.stringify(old.ingredients || []) !== JSON.stringify(row.ingredients));
+  if (meals.length && changed) {
+    const updated = { ...old, ...row };
+    const keep = keysOf([...planMeals.filter((m) => m.recipe_id !== id).map((m) => m.recipes), updated]);
+    for (const meal of meals) {
+      await replaceInGrocery(mealRecipe(meal), scaledRecipe(updated, meal.servings), keep);
+      await loadGrocery();
+    }
+    groceryNote = " Grocery list updated.";
+  }
+  resetRecipeForm();
+  await loadAll();
+  showTab("recipes");
+  toast(`Recipe updated.${groceryNote}`);
 }
 
 async function deleteRecipe(id) {
@@ -577,15 +794,37 @@ function renderPlanner() {
   }
 
   const confirmed = !!activePlan.confirmed_at;
-  const list = planMeals.length
-    ? `<ul class="meal-list">${planMeals.map((m) => `
+  const mealRow = (m) => `
         <li>
-          <button class="link" data-action="open" data-from="plan" data-id="${m.recipes.id}">${esc(m.recipes.title)}</button>
+          <div class="meal-name">
+            <button class="link" data-action="open" data-from="plan" data-meal="${m.id}" data-id="${m.recipes.id}">${esc(m.recipes.title)}</button>
+            ${m.servings ? `<span class="muted serves-note">serves ${m.servings}</span>` : ""}
+          </div>
           <div class="meal-tools">
-            <button class="swap-btn" data-action="swap-open" data-id="${m.id}" aria-haspopup="listbox">Swap for... ▾</button>
+            <select class="day-pick" data-action="set-day" data-id="${m.id}" aria-label="Day for ${esc(m.recipes.title)}">
+              <option value="">No day</option>
+              ${DAYS.map((d, i) => `<option value="${i}" ${m.day === i ? "selected" : ""}>${d.slice(0, 3)}</option>`).join("")}
+            </select>
+            <button class="swap-btn" data-action="swap-open" data-id="${m.id}" aria-haspopup="listbox">Swap ▾</button>
             <button class="ghost danger" data-action="remove-meal" data-id="${m.id}">Remove</button>
           </div>
-        </li>`).join("")}</ul>`
+        </li>`;
+  // Dinners with a day are listed Monday to Sunday; the rest follow under "No day yet"
+  const hasDays = planMeals.some((m) => m.day !== null && m.day !== undefined);
+  let rows = "";
+  if (hasDays) {
+    DAYS.forEach((d, i) => {
+      const onDay = planMeals.filter((m) => m.day === i);
+      if (onDay.length) rows += `<li class="day-head">${d}</li>` + onDay.map(mealRow).join("");
+    });
+    const unset = planMeals.filter((m) => m.day === null || m.day === undefined);
+    if (unset.length) rows += `<li class="day-head">No day yet</li>` + unset.map(mealRow).join("");
+  } else {
+    rows = planMeals.map(mealRow).join("");
+  }
+  const list = planMeals.length
+    ? `<ul class="meal-list">${rows}</ul>
+       ${hasDays ? "" : `<p class="muted hint-left">Pick a day for each dinner to list them in order.</p>`}`
     : `<p class="muted">No dinners added yet.</p>`;
 
   const options = recipes
@@ -612,6 +851,18 @@ function renderPlanner() {
             I'm done building this week's plan
           </button>`}
     </div>`;
+}
+
+const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+async function setDay(mealId, value) {
+  const meal = planMeals.find((m) => m.id === mealId);
+  if (!meal) return;
+  const day = value === "" ? null : +value;
+  const { error } = await sb.from("plan_meals").update({ day }).eq("id", mealId);
+  if (error) { dbError(error); return renderPlanner(); }
+  meal.day = day;
+  renderPlanner();
 }
 
 // ---------- favorites ----------
@@ -724,7 +975,16 @@ async function ensureDraftPlan() {
   if (activePlan && !activePlan.confirmed_at) return activePlan.id;
   const { data, error } = await sb.from("meal_plans").insert({}).select("id").single();
   if (error) { toast(error.message); return null; }
+  await clearChecked();
   return data.id;
+}
+
+// A new week starts with an empty "Checked off" section
+async function clearChecked() {
+  const ids = groceryRows.filter((g) => g.checked_at).map((g) => g.id);
+  if (!ids.length) return;
+  const { error } = await sb.from("grocery_items").delete().in("id", ids);
+  if (error) toast(error.message);
 }
 
 async function generatePlan() {
@@ -754,8 +1014,31 @@ async function generatePlan() {
 // Adds (sign 1) or takes away (sign -1) one recipe's ingredients on the grocery list, so
 // changing a confirmed plan keeps the list in step. Amounts edited by hand are adjusted, not replaced.
 // keepKeys: ingredients other dinners in the plan still use, so items with no amount stay.
-async function adjustGrocery(recipe, sign, keepKeys = new Set()) {
-  const rows = visibleGrocery().map((g) => {
+function adjustGrocery(recipe, sign, keepKeys = new Set()) {
+  return adjustGroups(groupIngredients(recipe.ingredients || []), sign, keepKeys);
+}
+
+// Changing a dinner (servings, or its recipe was edited) only touches what actually changed,
+// so items already checked off stay checked off
+async function replaceInGrocery(before, after, keepKeys) {
+  const slot = (g) => `${g.key}|${g.amount ? g.amount.dim : "-"}`;
+  const was = new Map(groupIngredients(before.ingredients || []).map((g) => [slot(g), g]));
+  const now = new Map(groupIngredients(after.ingredients || []).map((g) => [slot(g), g]));
+  const more = [], less = [];
+  for (const [k, g] of now) {
+    const old = was.get(k);
+    if (!old) more.push(g);
+    else if (g.amount && g.amount.value - old.amount.value > 1e-6) more.push({ ...g, amount: { ...g.amount, value: g.amount.value - old.amount.value } });
+    else if (g.amount && old.amount.value - g.amount.value > 1e-6) less.push({ ...g, amount: { ...g.amount, value: old.amount.value - g.amount.value } });
+  }
+  for (const [k, g] of was) if (!now.has(k)) less.push(g);
+  const ok = await adjustGroups(less, -1, keepKeys);
+  await loadGrocery();
+  return ok && adjustGroups(more, 1);
+}
+
+async function adjustGroups(groups, sign, keepKeys = new Set()) {
+  const rows = visibleGrocery().filter((g) => !g.checked_at).map((g) => {
     const parts = itemParts(g);
     return { g, parts, key: cleanName(parts.name), amount: parseAmount(parts.quantity) };
   });
@@ -764,16 +1047,21 @@ async function adjustGrocery(recipe, sign, keepKeys = new Set()) {
     .update({ name: row.parts.name, quantity: amountText(row.amount) }).eq("id", row.g.id));
   const drop = (row) => jobs.push(sb.from("grocery_items").delete().eq("id", row.g.id));
 
-  for (const ing of groupIngredients(recipe.ingredients || [])) {
+  for (const ing of groups) {
     const same = rows.filter((r) => r.key === ing.key);
     const match = ing.amount
       ? same.find((r) => r.amount && r.amount.dim === ing.amount.dim)
       : sign > 0 ? same[0] : same.find((r) => !r.amount);
+    // An item already listed without an amount takes this one, rather than appearing twice
+    const blank = sign > 0 && ing.amount && !match ? same.find((r) => !r.amount) : null;
 
     if (sign > 0) {
       if (match && ing.amount) {
         match.amount.value += ing.amount.value;
         save(match);
+      } else if (blank) {
+        blank.amount = { ...ing.amount };
+        save(blank);
       } else if (!match) {
         jobs.push(sb.from("grocery_items").insert({
           plan_id: activePlan.id,
@@ -807,11 +1095,13 @@ async function swapMeal(planMealId, recipeId) {
   const meal = planMeals.find((m) => m.id === planMealId);
   const next = recipes.find((r) => r.id === recipeId);
   if (!meal || !next) return;
-  const { error } = await sb.from("plan_meals").update({ recipe_id: recipeId }).eq("id", planMealId);
-  if (error) return toast(error.message);
+  // A swapped-in dinner starts at its own recipe's servings
+  const change = meal.servings ? { recipe_id: recipeId, servings: null } : { recipe_id: recipeId };
+  const { error } = await sb.from("plan_meals").update(change).eq("id", planMealId);
+  if (error) return dbError(error);
   if (activePlan.confirmed_at) {
     const others = planMeals.filter((m) => m.id !== planMealId).map((m) => m.recipes);
-    await adjustGrocery(meal.recipes, -1, keysOf([...others, next]));
+    await adjustGrocery(mealRecipe(meal), -1, keysOf([...others, next]));
     await loadGrocery();
     await adjustGrocery(next, 1);
     toast(`Swapped in ${next.title}. Grocery list updated.`);
@@ -843,7 +1133,7 @@ async function removeMeal(id) {
   if (error) return toast(error.message);
   if (activePlan.confirmed_at && meal) {
     const others = planMeals.filter((m) => m.id !== id).map((m) => m.recipes);
-    await adjustGrocery(meal.recipes, -1, keysOf(others));
+    await adjustGrocery(mealRecipe(meal), -1, keysOf(others));
     toast(`Removed ${meal.recipes.title}. Grocery list updated.`);
   }
   await refreshPlan();
@@ -852,6 +1142,7 @@ async function removeMeal(id) {
 async function newPlan() {
   const { error } = await sb.from("meal_plans").insert({});
   if (error) return toast(error.message);
+  await clearChecked();
   await refreshPlan();
   toast("New plan started");
 }
@@ -864,7 +1155,7 @@ async function confirmPlan() {
   );
   if (!ok) return;
 
-  const items = combineIngredients(planMeals.map((m) => m.recipes));
+  const items = combineIngredients(planMeals.map(mealRecipe));
   if (items.length) {
     const rows = items.map((i) => ({ plan_id: activePlan.id, name: i.name, quantity: i.quantity }));
     const { error } = await sb.from("grocery_items").insert(rows);
@@ -960,6 +1251,7 @@ function previewSwap(id) {
     r.minutes ? `${r.minutes} min` : null,
     `serves ${r.servings}`,
     last ? `last had ${ago(last)}` : "not had yet",
+    r.rating ? `${starText(r.rating)}` : null,
   ].filter(Boolean).join(" · ");
   const ings = r.ingredients || [];
   const steps = splitSteps(r.steps);
@@ -1051,7 +1343,9 @@ const itemCategory = (g) => {
 };
 
 function renderGrocery() {
-  const items = visibleGrocery();
+  const all = visibleGrocery();
+  const items = all.filter((g) => !g.checked_at);
+  const checked = all.filter((g) => g.checked_at).sort((a, b) => a.checked_at.localeCompare(b.checked_at));
   const row = (g) => {
     const { name, quantity } = itemParts(g);
     const current = itemCategory(g);
@@ -1082,8 +1376,27 @@ function renderGrocery() {
     }
   });
   if (!items.length) {
-    html += `<p class="muted empty">Nothing on the list yet.</p>`;
-  } else {
+    html += checked.length
+      ? `<p class="muted empty">Everything's checked off.</p>`
+      : `<p class="muted empty">Nothing on the list yet.</p>`;
+  }
+  if (checked.length) {
+    html += `<div class="card checked-card"><p class="group-title">Checked off (${checked.length})</p>
+      ${checked.map((g) => {
+        const { name, quantity } = itemParts(g);
+        return `
+        <div class="item checked">
+          <input type="checkbox" checked data-action="check-item" data-id="${g.id}" aria-label="Put ${esc(name)} back on the list">
+          <button class="item-name" data-action="item-info" data-id="${g.id}" title="Edit">
+            <span class="item-title">${esc(name)}</span>
+            ${quantity ? `<span class="item-qty">${esc(quantity)}</span>` : ""}
+          </button>
+        </div>`;
+      }).join("")}
+      <p class="muted small">Untick to put an item back. This section clears when you start a new weekly plan.</p>
+    </div>`;
+  }
+  if (all.length) {
     html += `<p class="muted hint">Tap an item to change its name or quantity, or to remove it.</p>`;
   }
   $("grocery-list").innerHTML = html;
@@ -1155,8 +1468,23 @@ async function setCategory(id, category) {
   renderGrocery();
 }
 
-// Checking an item clears it from the list
-async function checkItem(id) {
+// Checking an item moves it to the "Checked off" section; unchecking moves it back.
+// The list updates straight away, and goes back if the save fails.
+async function checkItem(id, on) {
+  const item = groceryRows.find((g) => g.id === id);
+  if (!item) return;
+  const before = item.checked_at;
+  item.checked_at = on ? new Date().toISOString() : null;
+  renderGrocery();
+  const { error } = await sb.from("grocery_items").update({ checked_at: item.checked_at }).eq("id", id);
+  if (error) {
+    item.checked_at = before;
+    renderGrocery();
+    dbError(error);
+  }
+}
+
+async function deleteItem(id) {
   const { error } = await sb.from("grocery_items").delete().eq("id", id);
   if (error) return toast(error.message);
   await loadGrocery();
@@ -1170,7 +1498,8 @@ document.addEventListener("click", async (e) => {
   if (!el) return;
   const id = el.dataset.id;
   switch (el.dataset.action) {
-    case "open": return openRecipe(id, el.dataset.from === "plan");
+    case "open": return openRecipe(id, el.dataset.from === "plan", el.dataset.meal || null);
+    case "edit-recipe": return editRecipe(id);
     case "add-meal": return addMeal(id);
     case "add-meal-from-picker": {
       const pick = $("plan-pick")?.value;
@@ -1214,7 +1543,11 @@ window.addEventListener("resize", () => swapState && closeSwap());
 
 document.addEventListener("change", (e) => {
   const el = e.target.closest("[data-action='check-item']");
-  if (el && el.checked) checkItem(el.dataset.id);
+  if (el) checkItem(el.dataset.id, el.checked);
+
+  if (e.target.matches?.("[data-action='set-day']")) {
+    setDay(e.target.dataset.id, e.target.value);
+  }
 
   if (e.target.matches?.("[data-action='set-category']")) {
     setCategory(e.target.dataset.id, e.target.value);

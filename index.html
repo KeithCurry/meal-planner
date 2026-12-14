@@ -42,7 +42,7 @@
 
       <div id="tab-add" class="tab" hidden>
         <div class="card">
-          <h2>Add a recipe</h2>
+          <h2 id="form-title">Add a recipe</h2>
           <label class="upload">
             <span>Upload a recipe PDF to fill the form</span>
             <input type="file" id="r-pdf" accept="application/pdf">
@@ -62,7 +62,10 @@
             <label>Steps
               <textarea id="r-steps" rows="8"></textarea>
             </label>
-            <button type="submit" class="primary">Save recipe</button>
+            <div class="form-actions">
+              <button type="submit" id="r-save" class="primary">Save recipe</button>
+              <button type="button" id="r-cancel" class="ghost" hidden>Cancel</button>
+            </div>
           </form>
         </div>
       </div>
@@ -108,14 +111,24 @@
     <div class="dialog-body">
       <button id="dialog-close" class="ghost dialog-close" aria-label="Close">×</button>
       <h2 id="d-title"></h2>
+      <div id="d-rating" class="stars" aria-label="Your rating"></div>
       <p id="d-meta" class="muted"></p>
       <button id="wake-btn" class="wake-btn" type="button" aria-pressed="false" hidden>
         <span class="wake-icon" aria-hidden="true">☀</span> <span class="wake-label">Keep screen on</span>
       </button>
+      <div class="servings-row">
+        <span class="servings-label">Servings</span>
+        <button type="button" id="serv-minus" class="serv-btn" aria-label="Fewer servings">−</button>
+        <span id="serv-count" class="serv-count" aria-live="polite"></span>
+        <button type="button" id="serv-plus" class="serv-btn" aria-label="More servings">+</button>
+        <span id="serv-note" class="muted serv-note"></span>
+      </div>
       <h3>Ingredients</h3>
       <ul id="d-ingredients"></ul>
       <h3>Steps</h3>
+      <p id="steps-hint" class="muted steps-hint" hidden>Tap a step when it's done. <button type="button" id="steps-reset" class="link" hidden>Start over</button></p>
       <ol id="d-steps"></ol>
+      <div class="dialog-foot"><button type="button" id="d-edit" class="ghost">Edit recipe</button></div>
     </div>
   </dialog>
 

@@ -398,3 +398,67 @@ dialog::backdrop { background: rgba(20, 30, 25, 0.45); }
   #d-ingredients, #d-steps { font-size: 1.08rem; max-height: none; overflow: visible; }
   #d-ingredients li, #d-steps li { margin-bottom: 0.7rem; }
 }
+
+/* ---------- recipe card: rating, servings, steps ---------- */
+.stars { display: flex; align-items: center; gap: 0.1rem; margin: -0.3rem 0 0.4rem; }
+.star {
+  border: none;
+  background: none;
+  padding: 0.1rem 0.15rem;
+  font-size: 1.6rem;
+  line-height: 1;
+  color: #c9d1cc;
+}
+.star.on { color: #e0a526; }
+.star:hover { color: #e0a526; background: none; }
+.rating-note { margin-left: 0.5rem; font-size: 0.85rem; }
+.stars-mini { color: #e0a526; font-size: 0.95rem; letter-spacing: 0.05em; margin: -0.2rem 0 0.2rem; }
+.servings-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.8rem; }
+.servings-label { font-weight: 600; font-size: 0.92rem; }
+.serv-btn {
+  width: 2.2rem;
+  height: 2.2rem;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 1.2rem;
+  line-height: 1;
+  color: var(--accent-dark);
+}
+.serv-count { min-width: 1.6rem; text-align: center; font-weight: 700; font-size: 1.1rem; }
+.serv-note { font-size: 0.85rem; }
+.steps-hint { margin: -0.2rem 0 0.5rem; font-size: 0.85rem; }
+.steps-hint .link { font-size: inherit; margin-left: 0.3rem; }
+#d-steps li.step { cursor: pointer; border-radius: 8px; padding: 0.15rem 0.35rem; margin-left: -0.35rem; transition: opacity 0.15s, background 0.15s; }
+#d-steps li.step:hover { background: var(--accent-soft); }
+#d-steps li.step:focus-visible { outline: 2px solid var(--accent); }
+#d-steps li.step.done { opacity: 0.45; text-decoration: line-through; }
+.dialog-foot { margin-top: 1.4rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+
+/* ---------- weekly plan days ---------- */
+.meal-list li.day-head {
+  border-bottom: none;
+  padding: 1rem 0.2rem 0.1rem;
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  font-weight: 600;
+}
+.meal-name { display: flex; flex-direction: column; align-items: flex-start; }
+.serves-note { font-size: 0.8rem; }
+.day-pick { width: auto; padding: 0.35rem 0.4rem; font-size: 0.85rem; }
+.hint-left { margin: -0.4rem 0 1rem; font-size: 0.85rem; }
+
+/* ---------- grocery: checked off ---------- */
+.checked-card .item.checked .item-title,
+.checked-card .item.checked .item-qty { font-style: italic; text-decoration: line-through; color: var(--muted); }
+.checked-card .small { font-size: 0.8rem; margin: 0.6rem 0 0; }
+
+/* ---------- recipe form ---------- */
+.form-actions { display: flex; gap: 0.5rem; }
+
+@media (max-width: 640px) {
+  .star { font-size: 1.9rem; }
+  .serv-btn { width: 2.6rem; height: 2.6rem; }
+  #d-steps li.step { padding: 0.3rem 0.4rem; }
+}
